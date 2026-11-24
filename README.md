@@ -1,4 +1,4 @@
-# Jazmin's JukeBox ♪
+# Jazmin's JukeBox ♪      [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/MindFarter/Jazmin-s-Jukebox)
 
 A standalone, self-contained digital music system for the **Raspberry Pi Zero 2 W**: local MP3/WAV/FLAC playback, internet radio, a retro jukebox interface on a 2-inch touchscreen, and a full phone web interface — with **no dependence on Volumio, Spotify, or any cloud service**. Anyone can install it, fork it, and make their own version.
 
