@@ -1,9 +1,9 @@
 """
-Jazmin's JukeBox - main touchscreen application (v2, landscape design).
+Jazmin's JukeBox - main touchscreen application (v0.0.2, 480x320 landscape).
 
 Matches the user's design: dark background, orange outlines, green text,
 vinyl-record splash with the JJukebox.gif animation, and a settings page
-with source selection (MP3 from the screen's SD card / Internet Radio).
+with source selection (MP3 files from the Pi's SD card / Internet Radio).
 
 Screens:
   SPLASH    JJukebox.gif on an amber gradient, 3 seconds at boot
@@ -11,7 +11,7 @@ Screens:
   SETTINGS  icon grid (Music/Radio/Mute/WiFi/BT/Clock/Power/Battery/Back)
             + scrollable station list + MP3 entry
 
-Runs headless on the 320x240 (landscape) SPI display. Talks to Mopidy.
+Runs headless on the 480x320 (landscape) HDMI touchscreen. Talks to Mopidy.
 """
 
 import json
@@ -25,26 +25,28 @@ import urllib.parse
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from display import ST7789
-from touch import CST816D
+from fbdisplay import FbDisplay
+from touch import UsbTouch
 from mopidy_client import MopidyClient, MopidyError
 from albumart import AlbumArt
+
+__version__ = "0.0.2"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(BASE_DIR, "assets")
 CONFIG_PATH = os.environ.get("JUKEBOX_CONFIG", "/etc/jukebox/jukebox.json")
 
-SCREEN_W = 320   # landscape
-SCREEN_H = 240
-SPLASH_GIF_SIZE = 176
+SCREEN_W = 480   # landscape (Osoyoo 3.5" HDMI screen)
+SCREEN_H = 320
+SPLASH_GIF_SIZE = 256
 
 
 class ScaledDraw:
     """Anti-aliasing wrapper around ImageDraw.
 
-    The UI is described in 320x240 coordinates but drawn onto a
-    SCALE-times larger image (default 640x480), then downsampled to
-    320x240 with Lanczos. Every circle, line and rounded rectangle
+    The UI is described in 480x320 coordinates but drawn onto a
+    SCALE-times larger image (default 960x640), then downsampled to
+    480x320 with Lanczos. Every circle, line and rounded rectangle
     comes out smooth instead of jagged, on the real panel as well as
     in screenshots.
     """
@@ -101,14 +103,13 @@ DEFAULT_CONFIG = {
     "mopidy_url": "http://127.0.0.1:6680/mopidy/rpc",
     "splash_seconds": 3.0,
     "gif_path": "/opt/jukebox/assets/JJukebox.gif",
-    "music_dir": "/mnt/screen-sd",
+    "music_dir": "/var/lib/mopidy/music",
     "dim_after_seconds": 60,
     "display": {
-        "rotation": 90,
-        "pins": {"dc": 17, "rst": 4, "bl": 12},
-        "spi": {"bus": 0, "device": 0, "speed_hz": 40000000},
+        "device": "/dev/fb0",
     },
-    "touch": {"swap_xy": True, "flip_x": False, "flip_y": False},
+    "touch": {"device": None, "name_hint": None,
+              "swap_xy": False, "flip_x": False, "flip_y": False},
     "colors": {
         "bg": (6, 6, 6),
         "orange": (255, 149, 40),
@@ -162,11 +163,11 @@ def load_presets(path):
 class Fonts:
     def __init__(self):
         d = os.path.join(BASE_DIR, "fonts")
-        self.header = self._load(os.path.join(d, "Righteous-Regular.ttf"), 17)
-        self.header_small = self._load(os.path.join(d, "Righteous-Regular.ttf"), 13)
-        self.text = self._load(os.path.join(d, "DejaVuSans-Bold.ttf"), 14)
-        self.small = self._load(os.path.join(d, "DejaVuSans-Bold.ttf"), 11)
-        self.tiny = self._load(os.path.join(d, "DejaVuSans-Bold.ttf"), 9)
+        self.header = self._load(os.path.join(d, "Righteous-Regular.ttf"), 22)
+        self.header_small = self._load(os.path.join(d, "Righteous-Regular.ttf"), 17)
+        self.text = self._load(os.path.join(d, "DejaVuSans-Bold.ttf"), 18)
+        self.small = self._load(os.path.join(d, "DejaVuSans-Bold.ttf"), 14)
+        self.tiny = self._load(os.path.join(d, "DejaVuSans-Bold.ttf"), 12)
 
     def _load(self, path, size):
         if os.path.exists(path):
@@ -360,22 +361,30 @@ def hit(x, y, box):
     return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
 
-def circle_hit(x, y, cx, cy, r=26):
+def circle_hit(x, y, cx, cy, r=34):
     return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
 
 
-BTN_Y = 178          # player transport row
-BTN_XS = [30, 82, 134, 186, 238, 290]
+BTN_Y = 246          # player transport row
+BTN_R = 29           # button radius (hit area is a little larger)
+BTN_XS = [45, 123, 201, 279, 357, 435]
 (BTN_PREV, BTN_PLAY, BTN_STOP, BTN_NEXT, BTN_SHUF, BTN_SET) = range(6)
+MUTE_XY = (102, 17)               # speaker icon in the status bar = mute toggle
 
-ART_BOX = (16, 38, 112, 134)      # album art / GIF
-CARD = (8, 30, 312, 146)
-PROG = (12, 210, 308, 228)
+CARD = (10, 44, 470, 204)
+ART_BOX = (22, 56, 162, 196)      # album art / GIF (136 px inside the border)
+ART_SIZE = 136
+TEXT_X, TEXT_W = 178, 282         # track text column inside the card
+PROG = (16, 284, 464, 306)
 
-GRID_X = [32, 80, 128]           # settings icon grid (fills the left column)
-GRID_Y = [78, 134, 190]
+GRID_X = [50, 122, 194]           # settings icon grid (fills the left column)
+GRID_Y = [98, 178, 258]
 # (cx, cy) index order: Music Radio Mute / WiFi BT Clock / Power Battery Back
-STATION_PANEL = (156, 8, 314, 232)
+STATION_PANEL = (236, 10, 470, 310)
+ROW_Y0, ROW_H, ROWS_VISIBLE = 20, 52, 4
+PIN_Y = 232                       # pinned "MP3 files" row starts here
+YES_BOX = (104, 168, 204, 212)
+NO_BOX = (276, 168, 376, 212)
 
 
 # ---------------------------------------------------------------------------
@@ -410,32 +419,26 @@ class JukeBoxApp:
         self._dimmed = False
         self._last_activity = time.monotonic()
         self._stop = False
+        self._splash_bg = None
 
         self.sim = sim_display is not None
 
-        # display (landscape)
+        # display (HDMI framebuffer)
         if sim_display is not None:
             self.display = sim_display
         else:
-            dcfg = self.cfg["display"]
-            self.display = ST7789(
-                width=240, height=320,
-                rotation=dcfg.get("rotation", 90),
-                spi_bus=dcfg.get("spi", {}).get("bus", 0),
-                spi_device=dcfg.get("spi", {}).get("device", 0),
-                spi_speed_hz=dcfg.get("spi", {}).get("speed_hz", 40000000),
-                pin_dc=dcfg.get("pins", {}).get("dc", 17),
-                pin_rst=dcfg.get("pins", {}).get("rst", 4),
-                pin_bl=dcfg.get("pins", {}).get("bl", 12))
+            self.display = FbDisplay(self.cfg["display"].get("device", "/dev/fb0"))
 
         if sim_touch is not None:
             self.touch = sim_touch
         else:
             tcfg = self.cfg.get("touch", {})
-            self.touch = CST816D(width=SCREEN_W, height=SCREEN_H,
-                                 swap_xy=tcfg.get("swap_xy", True),
-                                 flip_x=tcfg.get("flip_x", False),
-                                 flip_y=tcfg.get("flip_y", False))
+            self.touch = UsbTouch(width=SCREEN_W, height=SCREEN_H,
+                                  device=tcfg.get("device"),
+                                  name_hint=tcfg.get("name_hint"),
+                                  swap_xy=tcfg.get("swap_xy", False),
+                                  flip_x=tcfg.get("flip_x", False),
+                                  flip_y=tcfg.get("flip_y", False))
 
         self.mopidy = MopidyClient(url=self.cfg.get(
             "mopidy_url", "http://127.0.0.1:6680/mopidy/rpc"))
@@ -443,7 +446,7 @@ class JukeBoxApp:
         # render at 2x and downsample -> anti-aliased UI (see ScaledDraw)
         self.scale = max(1, int(self.cfg.get("render_scale", 2)))
         self.art = AlbumArt(self.mopidy, self.cfg.get("music_dir"),
-                            size=92 * self.scale)
+                            size=ART_SIZE * self.scale)
 
         gif_path = self.cfg.get(
             "gif_path", os.path.join(ASSETS, "JJukebox.gif"))
@@ -499,25 +502,23 @@ class JukeBoxApp:
 
     # -- splash ------------------------------------------------------------------
     def draw_splash(self):
-        # amber radial gradient (darker at edges and bottom) via numpy,
-        # rendered at render_scale for a smooth result
+        # amber radial gradient (darker at edges and bottom), computed once
+        # at render_scale; it never changes between frames
         import numpy as np
         s = self.scale
-        cx, cy = SCREEN_W / 2, SCREEN_H / 2 - 10
-        ys, xs = np.mgrid[0:SCREEN_H * s, 0:SCREEN_W * s].astype("float32")
-        dist = np.sqrt(((xs - cx * s) / (210.0 * s)) ** 2 +
-                       ((ys - cy * s) / (190.0 * s)) ** 2)
-        t = np.clip(dist, 0, 1)
-        # center (150,100,34) -> edge (46,28,10); extra darkening at bottom
-        r = 150 - 104 * t
-        g = 100 - 70 * t
-        b = 34 - 24 * t
-        bottom = np.clip((ys - SCREEN_H * s * 0.55) / (SCREEN_H * s * 0.45), 0, 1)
-        r = r * (1 - 0.25 * bottom)
-        g = g * (1 - 0.25 * bottom)
-        b = b * (1 - 0.25 * bottom)
-        arr = np.stack([r, g, b], axis=-1).astype("uint8")
-        bg = Image.fromarray(arr, "RGB")
+        if self._splash_bg is None:
+            cx, cy = SCREEN_W / 2, SCREEN_H / 2 - 15
+            ys, xs = np.mgrid[0:SCREEN_H * s, 0:SCREEN_W * s].astype("float32")
+            dist = np.sqrt(((xs - cx * s) / (315.0 * s)) ** 2 +
+                           ((ys - cy * s) / (285.0 * s)) ** 2)
+            t = np.clip(dist, 0, 1)
+            # center (150,100,34) -> edge (46,28,10); extra darkening at bottom
+            bottom = np.clip((ys - SCREEN_H * s * 0.55) / (SCREEN_H * s * 0.45), 0, 1)
+            k = 1 - 0.25 * bottom
+            arr = np.stack([(150 - 104 * t) * k, (100 - 70 * t) * k,
+                            (34 - 24 * t) * k], axis=-1).astype("uint8")
+            self._splash_bg = Image.fromarray(arr, "RGB")
+        bg = self._splash_bg.copy()
         # Keep the larger splash artwork centered with a clear screen margin.
         gif_frame = self.gif.frame()
         mask = Image.new("L", gif_frame.size, 0)
@@ -530,6 +531,11 @@ class JukeBoxApp:
         self.draw = ScaledDraw(self.image, s)
 
     # -- player screen --------------------------------------------------------------
+    def _icon(self, fn, cx, cy, col, z=1.0):
+        """Draw an icon zoomed by z about its own centre (icons are 20 px)."""
+        d = self.draw if z == 1 else ScaledDraw(self.image, self.scale * z)
+        fn(d, cx / z, cy / z, col)
+
     def draw_player(self):
         c = self.cfg["colors"]
         d = self.draw
@@ -537,74 +543,73 @@ class JukeBoxApp:
 
         # --- status bar (ON = green, OFF = grey)
         grey, green = c["grey"], c["green"]
-        icon_music(d, 14, 13, green if self.state.get("source") == "library" else grey)
-        icon_radio(d, 40, 13, green if self.state.get("source") == "radio" else grey)
+        src = self.state.get("source")
+        self._icon(icon_music, 22, 17, green if src == "library" else grey, 1.3)
+        self._icon(icon_radio, 62, 17, green if src == "radio" else grey, 1.3)
         if self.state.get("muted"):
-            icon_mute(d, 66, 13, grey)
+            self._icon(icon_mute, MUTE_XY[0], MUTE_XY[1], grey, 1.3)
         else:
-            icon_speaker(d, 66, 13, green)
+            self._icon(icon_speaker, MUTE_XY[0], MUTE_XY[1], green, 1.3)
         # clock
         try:
             clock = time.strftime("%I:%M %p").lstrip("0")
         except Exception:
             clock = ""
-        d.text((SCREEN_W // 2, 13), clock, font=self.fonts.text,
+        d.text((SCREEN_W // 2, 17), clock, font=self.fonts.text,
                fill=c["amber"], anchor="mm")
         # right side
-        icon_wifi(d, 236, 13, green if self.wifi_up else grey)
-        icon_bt(d, 254, 13, grey)          # no Bluetooth in the jukebox -> off
+        self._icon(icon_wifi, 358, 17, green if self.wifi_up else grey, 1.3)
+        self._icon(icon_bt, 392, 17, grey, 1.3)   # no Bluetooth in the jukebox -> off
         if self.undervoltage is True:
             power_label, power_color = "LOW", c["red"]
         elif self.undervoltage is False:
             power_label, power_color = "OK", green
         else:
             power_label, power_color = "--", grey
-        d.text((292, 13), power_label, font=self.fonts.tiny, fill=power_color,
+        d.text((438, 17), power_label, font=self.fonts.tiny, fill=power_color,
                anchor="rm")
-        icon_battery(d, 307, 13, power_color, pct=0)
-        d.line([0, 26, SCREEN_W, 26], fill=c["orange"], width=1)
+        self._icon(icon_battery, 456, 17, power_color, 1.3)
+        d.line([0, 34, SCREEN_W, 34], fill=c["orange"], width=1)
 
         # --- now playing card
-        d.rounded_rectangle(CARD, radius=10, outline=c["orange"], width=2,
+        d.rounded_rectangle(CARD, radius=12, outline=c["orange"], width=2,
                             fill=(10, 8, 6))
         # album art box (GIF when no art)
-        d.rounded_rectangle(ART_BOX, radius=6, outline=c["orange"], width=2)
+        d.rounded_rectangle(ART_BOX, radius=8, outline=c["orange"], width=2)
         art = self.art.get(self.state)
         if art is not None:
             self._paste(art, (ART_BOX[0] + 2, ART_BOX[1] + 2))
         else:
             gif_frame = self.gif.frame().resize(
-                (92 * self.scale, 92 * self.scale), Image.LANCZOS)
+                (ART_SIZE * self.scale, ART_SIZE * self.scale), Image.LANCZOS)
             self._paste(gif_frame, (ART_BOX[0] + 2, ART_BOX[1] + 2))
 
         # header + track info
-        src = self.state.get("source")
-        header = "Now Playing:  ♫ SD Card" if src == "library" else \
+        header = "Now Playing:  ♫ Music files" if src == "library" else \
                  "Now Playing:  Internet Radio"
         if not src:
             header = "Now Playing"
-        d.text((122, 46), header, font=self.fonts.small, fill=c["orange"])
+        d.text((TEXT_X, 58), header, font=self.fonts.small, fill=c["orange"])
         title = self.state.get("title") or "Nothing playing"
         subtitle = self.state.get("subtitle") or ""
         if not self.state.get("connected"):
             title = "Starting up…"
             subtitle = "Waiting for music service"
-        d.text((122, 68), self._fit(title, self.fonts.text, 182),
+        d.text((TEXT_X, 82), self._fit(title, self.fonts.text, TEXT_W),
                font=self.fonts.text, fill=c["green"])
-        d.text((122, 90), self._fit(subtitle, self.fonts.small, 182),
+        d.text((TEXT_X, 110), self._fit(subtitle, self.fonts.small, TEXT_W),
                font=self.fonts.small, fill=c["green_dim"])
 
-        # waveform equaliser (baseline y=126 so the time fits below it)
+        # waveform equaliser (baseline y=168 so the time fits below it)
         import math
-        x0 = 122
-        for i in range(24):
-            bx = x0 + i * 8
+        for i in range(28):
+            bx = TEXT_X + i * 10
             phase = self.eq_phase + i * 0.55
-            hgt = 4 + 14 * (0.5 + 0.5 * math.sin(phase))
+            hgt = 5 + 19 * (0.5 + 0.5 * math.sin(phase))
             if self.state.get("playback") != "playing":
-                hgt = 3
+                hgt = 4
             col = c["blue"] if i % 3 == 0 else (c["red"] if i % 3 == 1 else c["cyan"])
-            d.rectangle([bx, 126 - hgt, bx + 5, 126], fill=col)
+            d.rectangle([bx, 168 - hgt, bx + 7, 168], fill=col)
         self.eq_phase += 0.55
 
         # track time inside the card, below the analyser
@@ -615,19 +620,19 @@ class JukeBoxApp:
         if length > 0:
             tmm, tss = divmod(int(length / 1000), 60)
             tstr += f" / {tmm:02d}:{tss:02d}"
-        d.text((217, 138), tstr, font=self.fonts.small, fill=c["green"],
-               anchor="mm")
+        d.text((TEXT_X + TEXT_W // 2, 188), tstr, font=self.fonts.small,
+               fill=c["green"], anchor="mm")
 
         # --- transport buttons: border always orange, icon green when ON
         for i, bx in enumerate(BTN_XS):
             cy = BTN_Y
-            d.ellipse([bx - 23, cy - 23, bx + 23, cy + 23],
+            d.ellipse([bx - BTN_R, cy - BTN_R, bx + BTN_R, cy + BTN_R],
                       outline=c["orange"], width=2)
             if i == BTN_PLAY:
                 if self.state.get("playback") == "playing":
-                    icon_pause(d, bx, cy, c["green"])
+                    self._icon(icon_pause, bx, cy, c["green"], 1.4)
                 else:
-                    icon_play(d, bx, cy, c["orange"])
+                    self._icon(icon_play, bx, cy, c["orange"], 1.4)
             elif i == BTN_SHUF:
                 if src == "radio":
                     col = c["grey"]      # not applicable to radio
@@ -635,14 +640,14 @@ class JukeBoxApp:
                     col = c["green"]
                 else:
                     col = c["orange"]
-                icon_loop(d, bx, cy, col)
+                self._icon(icon_loop, bx, cy, col, 1.4)
             else:
                 icon = [icon_prev, None, icon_stop, icon_next,
                         None, icon_gear][i]
-                icon(d, bx, cy, c["orange"])
+                self._icon(icon, bx, cy, c["orange"], 1.4)
 
         # --- progress bar
-        d.rounded_rectangle(PROG, radius=8, fill=c["amber_dark"])
+        d.rounded_rectangle(PROG, radius=11, fill=c["amber_dark"])
         length = self.state.get("length_ms") or 0
         pos = self.state.get("position_ms") or 0
         if length > 0:
@@ -654,11 +659,11 @@ class JukeBoxApp:
         if frac > 0:
             d.rounded_rectangle([PROG[0], PROG[1],
                                  PROG[0] + int((PROG[2] - PROG[0]) * frac),
-                                 PROG[3]], radius=8, fill=c["amber"])
+                                 PROG[3]], radius=11, fill=c["amber"])
             hx = PROG[0] + int((PROG[2] - PROG[0]) * frac)
-            hx = max(PROG[0] + 6, min(hx, PROG[2] - 6))
-            d.ellipse([hx - 6, (PROG[1] + PROG[3]) // 2 - 6,
-                       hx + 6, (PROG[1] + PROG[3]) // 2 + 6], fill=c["amber"])
+            hx = max(PROG[0] + 8, min(hx, PROG[2] - 8))
+            hy = (PROG[1] + PROG[3]) // 2
+            d.ellipse([hx - 8, hy - 8, hx + 8, hy + 8], fill=c["amber"])
 
     # -- settings screen ---------------------------------------------------------------
     GRID_ITEMS = [
@@ -673,11 +678,11 @@ class JukeBoxApp:
         d.rectangle([0, 0, SCREEN_W, SCREEN_H], fill=c["bg"])
 
         # header box
-        d.rounded_rectangle([8, 6, 148, 44], radius=8, outline=c["orange"],
+        d.rounded_rectangle([10, 10, 214, 62], radius=10, outline=c["orange"],
                             width=2, fill=(14, 10, 6))
-        d.text((78, 17), "Jazmin's Jukebox", font=self.fonts.header_small,
+        d.text((112, 28), "Jazmin's Jukebox", font=self.fonts.header_small,
                fill=c["orange"], anchor="mm")
-        d.text((78, 34), "Settings", font=self.fonts.small, fill=c["amber"],
+        d.text((112, 48), "Settings", font=self.fonts.small, fill=c["amber"],
                anchor="mm")
 
         # 3x3 grid: border always orange, icon green when ON
@@ -701,16 +706,16 @@ class JukeBoxApp:
                     col_on = c["red"]
                 elif self.undervoltage is None:
                     col_on = c["grey"]
-            d.ellipse([cx - 19, cy - 19, cx + 19, cy + 19],
+            d.ellipse([cx - 27, cy - 27, cx + 27, cy + 27],
                       outline=c["orange"], width=2)
-            icons[key](d, cx, cy, col_on)
-            d.text((cx, cy + 30), label, font=self.fonts.small,
+            self._icon(icons[key], cx, cy, col_on, 1.4)
+            d.text((cx, cy + 40), label, font=self.fonts.small,
                    fill=c["green"], anchor="mm")
 
         # --- station list panel (4 visible stations + pinned MP3 row)
-        d.rounded_rectangle(STATION_PANEL, radius=10, outline=c["orange"],
+        d.rounded_rectangle(STATION_PANEL, radius=12, outline=c["orange"],
                             width=2, fill=(10, 8, 6))
-        n_visible = 4
+        n_visible = ROWS_VISIBLE
         max_scroll = max(0, len(self.presets) - n_visible)
         self.station_scroll = max(0, min(self.station_scroll, max_scroll))
         for i in range(n_visible):
@@ -718,34 +723,35 @@ class JukeBoxApp:
             if idx >= len(self.presets):
                 break
             st = self.presets[idx]
-            y = 16 + i * 42
+            y = ROW_Y0 + i * ROW_H
             active = (idx == self.active_station
                       and self.state.get("playback") == "playing")
             if active:
-                d.rounded_rectangle([160, y - 4, 306, y + 34], radius=6,
-                                   outline=c["amber"], width=1)
-            d.text((164, y + 9), self._fit(st.get("name", ""), self.fonts.small, 138),
+                d.rounded_rectangle([244, y, 452, y + ROW_H - 4], radius=8,
+                                    outline=c["amber"], width=1)
+            d.text((250, y + 15), self._fit(st.get("name", ""), self.fonts.small, 196),
                    font=self.fonts.small, anchor="lm",
                    fill=c["amber"] if active else c["green"])
-            d.text((164, y + 25), self._fit(st.get("genre", "radio"), self.fonts.tiny, 138),
+            d.text((250, y + 35), self._fit(st.get("genre", "radio"), self.fonts.tiny, 196),
                    font=self.fonts.tiny, anchor="lm", fill=c["green_dim"])
         # pinned MP3 entry at the bottom of the panel
         lib_active = (self.state.get("source") == "library"
                       and self.state.get("playback") == "playing")
-        d.line([162, 182, 308, 182], fill=(50, 40, 24), width=1)
+        d.line([246, PIN_Y - 2, 452, PIN_Y - 2], fill=(50, 40, 24), width=1)
         if lib_active:
-            d.rounded_rectangle([160, 186, 306, 228], radius=6,
-                               outline=c["amber"], width=1)
-        d.text((164, 200), "MP3 files", font=self.fonts.small, anchor="lm",
+            d.rounded_rectangle([244, PIN_Y + 4, 452, 302], radius=8,
+                                outline=c["amber"], width=1)
+        d.text((250, 258), "MP3 files", font=self.fonts.small, anchor="lm",
                fill=c["amber"] if lib_active else c["green"])
-        d.text((164, 216), "Screen SD card", font=self.fonts.tiny, anchor="lm",
+        d.text((250, 280), "Pi SD card", font=self.fonts.tiny, anchor="lm",
                fill=c["green_dim"])
         # scrollbar
         if max_scroll > 0:
-            d.rectangle([310, 12, 312, 172], fill=(30, 24, 16))
-            sb_h = 160 * n_visible / len(self.presets)
-            sb_y = 12 + (160 - sb_h) * self.station_scroll / max_scroll
-            d.rectangle([310, sb_y, 312, sb_y + sb_h], fill=c["orange"])
+            track = ROWS_VISIBLE * ROW_H
+            d.rectangle([458, ROW_Y0, 461, ROW_Y0 + track], fill=(30, 24, 16))
+            sb_h = track * n_visible / len(self.presets)
+            sb_y = ROW_Y0 + (track - sb_h) * self.station_scroll / max_scroll
+            d.rectangle([458, sb_y, 461, sb_y + sb_h], fill=c["orange"])
 
     # -- popups -----------------------------------------------------------------------
     def draw_popups(self):
@@ -758,38 +764,36 @@ class JukeBoxApp:
         c = self.cfg["colors"]
         d = self.draw
         if kind == "volume":
-            d.rectangle([60, 100, 260, 150], fill=(8, 6, 4))
-            d.rounded_rectangle([60, 100, 260, 150], radius=8,
+            d.rectangle([130, 125, 350, 195], fill=(8, 6, 4))
+            d.rounded_rectangle([130, 125, 350, 195], radius=10,
                                 outline=c["orange"], width=2)
             vol = self.state.get("volume", 0)
-            d.text((160, 112), f"VOLUME {vol}%", font=self.fonts.small,
+            d.text((240, 145), f"VOLUME {vol}%", font=self.fonts.small,
                    fill=c["amber"], anchor="mm")
-            d.rectangle([76, 126, 244, 138], fill=(50, 40, 20))
-            d.rectangle([76, 126, 76 + int(168 * vol / 100), 138],
+            d.rectangle([150, 164, 330, 180], fill=(50, 40, 20))
+            d.rectangle([150, 164, 150 + int(180 * vol / 100), 180],
                         fill=c["amber"])
         elif kind == "confirm-poweroff":
-            d.rectangle([40, 70, 280, 170], fill=(8, 6, 4))
-            d.rounded_rectangle([40, 70, 280, 170], radius=10,
+            d.rectangle([80, 90, 400, 230], fill=(8, 6, 4))
+            d.rounded_rectangle([80, 90, 400, 230], radius=12,
                                 outline=c["red"], width=2)
-            d.text((160, 90), "Shut Down", font=self.fonts.text,
+            d.text((240, 116), "Shut Down", font=self.fonts.text,
                    fill=c["red"], anchor="mm")
-            d.text((160, 108), "Jazmin's JukeBox?", font=self.fonts.small,
+            d.text((240, 144), "Jazmin's JukeBox?", font=self.fonts.small,
                    fill=c["white"], anchor="mm")
-            d.rounded_rectangle([56, 124, 136, 156], radius=6, outline=c["red"],
-                                width=2)
-            d.text((96, 140), "YES", font=self.fonts.small, fill=c["red"],
-                   anchor="mm")
-            d.rounded_rectangle([184, 124, 264, 156], radius=6,
-                                outline=c["green"], width=2)
-            d.text((224, 140), "NO", font=self.fonts.small, fill=c["green"],
-                   anchor="mm")
+            d.rounded_rectangle(YES_BOX, radius=8, outline=c["red"], width=2)
+            d.text(((YES_BOX[0] + YES_BOX[2]) // 2, 190), "YES",
+                   font=self.fonts.small, fill=c["red"], anchor="mm")
+            d.rounded_rectangle(NO_BOX, radius=8, outline=c["green"], width=2)
+            d.text(((NO_BOX[0] + NO_BOX[2]) // 2, 190), "NO",
+                   font=self.fonts.small, fill=c["green"], anchor="mm")
         elif kind == "info":
-            d.rectangle([40, 80, 280, 160], fill=(8, 6, 4))
-            d.rounded_rectangle([40, 80, 280, 160], radius=8,
+            d.rectangle([60, 110, 420, 210], fill=(8, 6, 4))
+            d.rounded_rectangle([60, 110, 420, 210], radius=10,
                                 outline=c["orange"], width=2)
-            d.text((160, 100), data.get("title", ""), font=self.fonts.small,
+            d.text((240, 140), data.get("title", ""), font=self.fonts.small,
                    fill=c["amber"], anchor="mm")
-            d.text((160, 122), data.get("body", ""), font=self.fonts.tiny,
+            d.text((240, 174), data.get("body", ""), font=self.fonts.tiny,
                    fill=c["green"], anchor="mm")
 
     # -- helpers -----------------------------------------------------------------------
@@ -829,7 +833,7 @@ class JukeBoxApp:
         try:
             self.mopidy.library_shuffle_all()
         except MopidyError as e:
-            self.popup = ("info", {"title": "MP3 — Screen SD card",
+            self.popup = ("info", {"title": "MP3 files — Pi SD card",
                                    "body": "No files found on the card."}, time.monotonic() + 2.5)
 
     # -- events -----------------------------------------------------------------------
@@ -844,14 +848,14 @@ class JukeBoxApp:
                 continue
             if ev.kind == "swipe_up":
                 if self.screen == "settings":
-                    self.station_scroll = max(0, self.station_scroll - 1)
+                    self.station_scroll += 1
                 else:
                     self.mopidy.volume_step(+10)
                     self._volume_popup()
                 continue
             if ev.kind == "swipe_down":
                 if self.screen == "settings":
-                    self.station_scroll += 1
+                    self.station_scroll = max(0, self.station_scroll - 1)
                 else:
                     self.mopidy.volume_step(-10)
                     self._volume_popup()
@@ -873,12 +877,12 @@ class JukeBoxApp:
         if self.popup:
             kind = self.popup[0]
             if kind == "confirm-poweroff":
-                if hit(x, y, (56, 124, 136, 156)):
+                if hit(x, y, YES_BOX):
                     self.popup = ("info", {"title": "Shutting down…",
                                            "body": "It is safe to unplug when the light goes out."},
                                   time.monotonic() + 30)
                     subprocess.Popen(["sudo", "systemctl", "poweroff"])
-                elif hit(x, y, (184, 124, 264, 156)):
+                elif hit(x, y, NO_BOX):
                     self.popup = None
                 return
             if kind in ("volume", "info"):
@@ -912,7 +916,7 @@ class JukeBoxApp:
                     self.screen = "settings"
                 return
         # speaker icon = mute toggle
-        if circle_hit(x, y, 58, 13, 14):
+        if circle_hit(x, y, MUTE_XY[0], MUTE_XY[1], 20):
             try:
                 muted = not self.state.get("muted")
                 self.mopidy.call("core.mixer.set_mute", muted=muted)
@@ -925,17 +929,17 @@ class JukeBoxApp:
         for idx, (label, key) in enumerate(self.GRID_ITEMS):
             col, row = idx % 3, idx // 3
             cx, cy = GRID_X[col], GRID_Y[row]
-            if circle_hit(x, y, cx, cy, 24):
+            if circle_hit(x, y, cx, cy, 32):
                 self._grid_action(key)
                 return
-        # station list rows (4 visible, 42px each) + pinned MP3 entry
+        # station list rows (4 visible, ROW_H px each) + pinned MP3 entry
         if hit(x, y, STATION_PANEL):
-            if y >= 182:                      # pinned MP3 entry
+            if y >= PIN_Y:                    # pinned MP3 entry
                 self.play_sd_music()
                 self.screen = "player"
                 return
-            rel_y = y - 12
-            idx = self.station_scroll + rel_y // 42
+            rel_y = y - ROW_Y0
+            idx = self.station_scroll + rel_y // ROW_H
             if rel_y >= 0 and idx < len(self.presets):
                 self.play_station(idx)
                 self.screen = "player"
@@ -994,7 +998,7 @@ class JukeBoxApp:
 
     # -- main loop -----------------------------------------------------------------------
     def run(self):
-        print("[jukebox] Jazmin's JukeBox UI starting")
+        print(f"[jukebox] Jazmin's JukeBox v{__version__} UI starting")
         self.touch.start()
         threading.Thread(target=self._poll_loop, daemon=True).start()
         last_render = 0.0

@@ -1,41 +1,28 @@
 """
-CST816D capacitive touch controller driver for Jazmin's JukeBox.
+USB capacitive touch driver for Jazmin's JukeBox (v0.0.2).
 
-The 2-inch Pi Hut / Waveshare panel's touch controller is a CST816D on
-I2C bus 1 at address 0x15. This driver polls the chip (like the
-vendor's own Raspberry Pi demo), so no kernel module or interrupt
-wiring is required - only TP_SDA/TP_SCL need to be connected.
+The Osoyoo 3.5" HDMI screen reports touch as a standard USB HID touchscreen
+(Linux evdev), so no I2C wiring or vendor driver is needed. This module
+finds the touchscreen, scales its raw coordinates to the UI's pixel grid
+and turns the raw finger events into the UI's gestures:
 
-Register map (from the CST816D datasheet):
-    0x01 gesture id
-    0x02 number of touch points
-    0x03 X_H (event flags in high nibble)
-    0x04 X_L
-    0x05 Y_H
-    0x06 Y_L
-
-Gesture ids: 0x01 slide down, 0x02 slide up, 0x03 slide left,
-0x04 slide right, 0x05 single tap, 0x0B double tap, 0x0C long press.
+    tap, double_tap, long_press, swipe_up/down/left/right
+    (swipe_up = finger moved up the screen)
 """
 
+import select
 import threading
 import time
 
 try:
-    import smbus2
+    import evdev
+    from evdev import ecodes
 except ImportError:  # allows simulation off-Pi
-    smbus2 = None
+    evdev = None
 
-
-GESTURES = {
-    0x01: "swipe_down",
-    0x02: "swipe_up",
-    0x03: "swipe_left",
-    0x04: "swipe_right",
-    0x05: "tap",
-    0x0B: "double_tap",
-    0x0C: "long_press",
-}
+SWIPE_PX = 50          # finger travel (UI pixels) that counts as a swipe
+LONG_PRESS_S = 0.7
+DOUBLE_TAP_S = 0.30
 
 
 class TouchEvent:
@@ -50,95 +37,112 @@ class TouchEvent:
         return f"<TouchEvent {self.kind} ({self.x},{self.y})>"
 
 
-class CST816D:
-    """Polled CST816D touch driver with a background reader thread."""
+def find_touchscreen(name_hint=None):
+    """Return the first evdev device that reports absolute X/Y plus a touch."""
+    for path in evdev.list_devices():
+        dev = evdev.InputDevice(path)
+        caps = dev.capabilities().get(ecodes.EV_ABS, [])
+        codes = {c[0] if isinstance(c, tuple) else c for c in caps}
+        has_xy = {ecodes.ABS_X, ecodes.ABS_Y} <= codes or \
+            {ecodes.ABS_MT_POSITION_X, ecodes.ABS_MT_POSITION_Y} <= codes
+        if has_xy and (not name_hint or name_hint.lower() in dev.name.lower()):
+            return dev
+        dev.close()
+    return None
 
-    I2C_ADDR = 0x15
 
-    def __init__(self, i2c_bus=1, poll_hz=30.0, width=240, height=320,
+class UsbTouch:
+    """evdev touchscreen reader with a background thread."""
+
+    def __init__(self, width=480, height=320, device=None, name_hint=None,
                  swap_xy=False, flip_x=False, flip_y=False):
-        self.width = width
-        self.height = height
-        self.swap_xy = swap_xy
-        self.flip_x = flip_x
-        self.flip_y = flip_y
+        self.width, self.height = width, height
+        self.swap_xy, self.flip_x, self.flip_y = swap_xy, flip_x, flip_y
         self._queue = []
         self._lock = threading.Lock()
         self._running = False
         self._thread = None
-        self._last_touch_time = 0.0
-
-        if smbus2 is not None:
-            self._bus = smbus2.SMBus(i2c_bus)
-        else:
-            self._bus = None
-
+        self._last_touch_time = time.monotonic()
+        self._dev = (evdev.InputDevice(device) if device
+                     else find_touchscreen(name_hint))
+        if self._dev is None:
+            raise RuntimeError("no USB touchscreen found "
+                               "(is the screen's Type-C touch cable plugged in?)")
+        print(f"[jukebox] touchscreen: {self._dev.name} ({self._dev.path})")
+        try:
+            self._dev.grab()      # keep taps away from the Linux console
+        except OSError:
+            pass
+        mt = ecodes.ABS_MT_POSITION_X in dict(
+            self._dev.capabilities().get(ecodes.EV_ABS, []))
+        self._ax = ecodes.ABS_MT_POSITION_X if mt else ecodes.ABS_X
+        self._ay = ecodes.ABS_MT_POSITION_Y if mt else ecodes.ABS_Y
+        self._info = {a: self._dev.absinfo(a) for a in (self._ax, self._ay)}
+        self._raw = {self._ax: 0, self._ay: 0}
+        self._touching = False
         self._down = False
-        self._down_x = 0
-        self._down_y = 0
+        self._start = (0, 0)
+        self._last = (0, 0)
         self._down_t = 0.0
         self._last_tap_t = 0.0
 
-    # -- raw read ------------------------------------------------------------
-    def _read_raw(self):
-        if self._bus is None:
-            return None
-        try:
-            data = self._bus.read_i2c_block_data(self.I2C_ADDR, 0x01, 6)
-        except OSError:
-            return None
-        gesture = data[0]
-        points = data[1] & 0x0F
-        x = ((data[2] & 0x0F) << 8) | data[3]
-        y = ((data[4] & 0x0F) << 8) | data[5]
-        return gesture, points, x, y
-
-    def _transform(self, x, y):
+    # -- coordinates ---------------------------------------------------------
+    def _to_screen(self):
+        fx = [(self._raw[a] - self._info[a].min) /
+              max(1, self._info[a].max - self._info[a].min)
+              for a in (self._ax, self._ay)]
         if self.swap_xy:
-            x, y = y, x
+            fx.reverse()
         if self.flip_x:
-            x = self.width - 1 - x
+            fx[0] = 1 - fx[0]
         if self.flip_y:
-            y = self.height - 1 - y
-        return x, y
+            fx[1] = 1 - fx[1]
+        return (int(fx[0] * (self.width - 1)), int(fx[1] * (self.height - 1)))
 
-    # -- event generation ----------------------------------------------------
-    def _process(self):
-        raw = self._read_raw()
-        if raw is None:
-            return
-        gesture, points, x, y = raw
+    # -- gestures ------------------------------------------------------------
+    def _frame(self):
+        """Called on every SYN_REPORT: one complete update of the finger."""
         now = time.monotonic()
         self._last_touch_time = now
-
-        if points >= 1:
+        if self._touching:
+            self._last = self._to_screen()
             if not self._down:
-                self._down = True
-                self._down_x, self._down_y = self._transform(x, y)
-                self._down_t = now
-        else:
-            if self._down:
-                self._down = False
-                dur = now - self._down_t
-                if dur > 0.7:
-                    self._emit(TouchEvent("long_press", self._down_x, self._down_y))
-                    return
-                if now - self._last_tap_t < 0.30:
-                    self._emit(TouchEvent("double_tap", self._down_x, self._down_y))
-                    self._last_tap_t = 0.0
-                else:
-                    self._emit(TouchEvent("tap", self._down_x, self._down_y))
-                    self._last_tap_t = now
+                self._down, self._start, self._down_t = True, self._last, now
+        elif self._down:
+            self._down = False
+            self._finish(now)
 
-        # gesture ids reported by the chip (swipes etc.)
-        if gesture in GESTURES and GESTURES[gesture] not in ("tap",):
-            self._emit(TouchEvent(GESTURES[gesture]))
+    def _finish(self, now):
+        sx, sy = self._start
+        dx, dy = self._last[0] - sx, self._last[1] - sy
+        if max(abs(dx), abs(dy)) >= SWIPE_PX:
+            if abs(dx) > abs(dy):
+                self._emit(TouchEvent("swipe_right" if dx > 0 else "swipe_left"))
+            else:
+                self._emit(TouchEvent("swipe_down" if dy > 0 else "swipe_up"))
+        elif now - self._down_t > LONG_PRESS_S:
+            self._emit(TouchEvent("long_press", sx, sy))
+        elif now - self._last_tap_t < DOUBLE_TAP_S:
+            self._emit(TouchEvent("double_tap", sx, sy))
+            self._last_tap_t = 0.0
+        else:
+            self._emit(TouchEvent("tap", sx, sy))
+            self._last_tap_t = now
+
+    def _handle(self, ev):
+        if ev.type == ecodes.EV_ABS and ev.code in self._raw:
+            self._raw[ev.code] = ev.value
+        elif ev.type == ecodes.EV_ABS and ev.code == ecodes.ABS_MT_TRACKING_ID:
+            self._touching = ev.value != -1
+        elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH:
+            self._touching = bool(ev.value)
+        elif ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT:
+            self._frame()
 
     def _emit(self, event):
         with self._lock:
             self._queue.append(event)
-            # keep the queue bounded
-            del self._queue[:-32]
+            del self._queue[:-32]     # keep the queue bounded
 
     # -- public API ----------------------------------------------------------
     def start(self):
@@ -149,13 +153,13 @@ class CST816D:
         self._thread.start()
 
     def _loop(self):
-        interval = 1.0 / self.poll_hz if self.poll_hz else 0.03
         while self._running:
             try:
-                self._process()
-            except Exception:
-                pass
-            time.sleep(interval)
+                if select.select([self._dev.fd], [], [], 0.2)[0]:
+                    for ev in self._dev.read():
+                        self._handle(ev)
+            except OSError:
+                time.sleep(1.0)      # unplugged; keep the UI alive
 
     def stop(self):
         self._running = False
@@ -164,8 +168,7 @@ class CST816D:
     def get_events(self):
         """Return and clear queued touch events."""
         with self._lock:
-            events = self._queue
-            self._queue = []
+            events, self._queue = self._queue, []
         return events
 
     def seconds_since_touch(self):

@@ -1,78 +1,109 @@
-# Hardware guide — Jazmin's JukeBox
+# Hardware guide — Jazmin's JukeBox (v0.0.2)
+
+> **Status:** v0.0.2 moves the project from the 2" SPI screen to the Osoyoo 3.5" HDMI screen. It was built from the manufacturer's specification page and checked in the off-Pi simulator (`sim/`), **not yet on real hardware**. Items marked ⚠ below are things to confirm when you build it.
+
+## Parts list
+
+| Part | Notes |
+|---|---|
+| Raspberry Pi Zero 2 W | the computer |
+| IQaudio DigiAMP+ (TAS5756M) | amplifier / DAC, powers the Pi through the GPIO header |
+| [Osoyoo 3.5" HDMI capacitive touch screen V3.0](https://osoyoo.com/2024/11/25/osoyoo-3-5-inch-hdmi-capacitive-touch-screen-v3-0/) | 480 × 320, micro-HDMI video in, USB Type-C for touch **and** power |
+| PA-1650-02 power supply, 65 W, 19 V 3.42 A | one supply for the whole jukebox (see "Power") |
+| Mini-HDMI (Pi Zero) → micro-HDMI (screen) cable | the Pi Zero 2 W has a *mini* HDMI port, the screen has a *micro* one |
+| Micro-USB OTG adapter + USB-A → USB-C cable | Pi Zero data port → screen's Type-C port (touch + 5 V) |
+| 2 × 15 W 4 Ω speakers | |
+| MicroSD card, 16 GB+ | OS **and** the music library |
+| Pi Zero → HAT adapter / header extender | the DigiAMP+ is a full-size HAT |
 
 ## The system
 
 ```
-                 Wi-Fi ──────┐
-   Phone (Iris UI)          ▼
-                      Pi Zero 2 W
-                     ┌───────────────┐
-   2" touch screen ───┤ SPI + I2C     │
-   (ST7789 + CST816D) │               │
-                     │  I2S + I2C    │
-                     └──────┬────────┘
-                            │
-                      IQaudio DigiAMP+
-                     (12–24 V DC in) ──── 12 V battery / AC-DC transformer
-                            │
-                    ┌───────┴───────┐
-                    │               │
-                Speaker L       Speaker R
-                (15 W 4 Ω)     (15 W 4 Ω)
+                  Wi-Fi ───────┐
+    Phone (Iris UI, Samba)     ▼
+                         Pi Zero 2 W ──── microSD (OS + music)
+                    ┌─────────────────┐
+                    │ mini-HDMI       ├──► micro-HDMI ┐
+                    │ micro-USB (data)├──► USB-C ─────┤  Osoyoo 3.5" screen
+                    │                 │               │  480x320, touch + 5 V
+                    │ GPIO header     │               ┘
+                    └────────┬────────┘
+                             │  I2S + I2C + 5 V to the Pi
+                       IQaudio DigiAMP+ ◄──── 19 V 3.42 A (PA-1650-02)
+                             │
+                     ┌───────┴───────┐
+                  Speaker L       Speaker R
+                  (15 W 4 Ω)      (15 W 4 Ω)
 ```
 
-## Display wiring (15-pin GH1.25 cable)
+## Screen wiring (no soldering, no GPIO)
 
-The Pi Hut 2" display module pins map to the Pi Zero 2 W header like this:
-
-| Module pin | Signal  | Pi header pin | Pi GPIO |
+| Cable | From | To | Carries |
 |---|---|---|---|
-| 1  | VCC     | 2  (5V)  | — |
-| 2  | 3V3     | 1  (3.3V)| — |
-| 3  | GND     | 6  (GND) | — |
-| 4  | MISO    | 21       | GPIO 9  |
-| 5  | MOSI    | 19       | GPIO 10 |
-| 6  | SCLK    | 23       | GPIO 11 |
-| 7  | SD_CS   | 22       | GPIO 7 (CE1) |
-| 8  | LCD_CS  | 24       | GPIO 8 (CE0) |
-| 9  | LCD_DC  | 11       | GPIO 17 |
-| 10 | LCD_RST | 7        | GPIO 4 |
-| 11 | LCD_BL  | 32       | GPIO 12 |
-| 12 | TP_SDA  | 3        | GPIO 2 (I2C SDA) |
-| 13 | TP_SCL  | 5        | GPIO 3 (I2C SCL) |
-| 14 | TP_INT  | not connected (we poll) | — |
-| 15 | TP_RST  | not connected (or 3.3V) | — |
+| Mini-HDMI → micro-HDMI | Pi Zero 2 W "HDMI" | screen "HDMI" (micro) | picture |
+| Micro-USB OTG adapter + USB-A → USB-C | Pi Zero 2 W **"USB"** port (the inner one, *not* "PWR IN") | screen Type-C | touch **and** the screen's 5 V |
 
-**The SD card slot on the screen is where the MP3s live.** The module's TF slot shares the SPI bus with the LCD, using its own chip select (SD_CS → GPIO 7 / CE1). The installer compiles a small device-tree overlay (`overlays/jazmin-sd.dts`) that binds the kernel's `mmc-spi-slot` driver to that chip select, so the card shows up as a normal disk and is mounted at **/mnt/screen-sd** — that is the JukeBox's music library. It is slower than a USB stick (~1 MB/s over SPI) but far more than enough for playing MP3s. Put MP3/WAV/FLAC files on the card (FAT32) from any computer, then run `sudo jukebox-scan`.
+The screen draws about 5 V × 0.2–0.23 A at full brightness (manufacturer figures), so the Pi's USB port can power it. Don't connect anything to the Pi's "PWR IN" micro-USB port: the DigiAMP+ powers the Pi.
 
-Notes:
-- The card must be inserted at boot, or inserted later and `sudo systemctl restart mopidy` run after mounting.
-- If you ever want to remove this feature, delete `dtoverlay=jazmin-sd` from `/boot/firmware/config.txt`.
-- A USB stick (via a micro-USB OTG adapter) also works as additional storage — add it to `media_dirs` in `/etc/mopidy/mopidy.conf`.
+The screen has a brightness button (10 % steps) and a power switch on its edge. It is 5-point capacitive touch; the JukeBox uses single-finger tap, hold and swipe.
 
-**GPIO conflicts — important.** The DigiAMP+ occupies GPIO 18–27 (I2S + amp control). That is why the wiring above uses GPIO 4/7/8/9/10/11/17 for the display and screen SD. Do not move LCD_DC/RST/BL or SD_CS onto GPIO 18–27 or the amp and screen will fight.
+Mechanical: 93.44 × 60.00 × 7.00 mm, display area 73.44 × 48.96 mm, M2.5 mounting threads (the page gives no hole drawing; measure yours before cutting a case).
 
-**Touch needs only SDA/SCL** (pins 12/13 on the module cable). The UI polls the CST816D over I2C at 0x15, so TP_INT/TP_RST can stay unconnected.
+### Screen resolution
 
-## DigiAMP+ wiring
+The screen's native resolution is **480 × 320**. The UI is drawn at 480 × 320 and written straight into the Linux framebuffer. It reads the framebuffer's real size and scales each frame if that is different, so another mode still shows a (slightly stretched) picture instead of a blank screen.
 
-- Power the DigiAMP+ from its own **12–24 V DC input** (centre-positive). Your 12 V battery or the correctly rated AC/DC transformer both work; the DigiAMP+ in turn powers the Pi over the GPIO header, so no separate USB supply is needed. **Do not also connect power to the Pi's USB power input while using the DigiAMP+.**
+Check what the Pi picked:
+
+```bash
+cat /sys/class/graphics/fb0/virtual_size   # expect 480,320
+```
+
+If you see something else (the manufacturer's page says to pick the resolution by hand in the desktop *Screen Configuration* tool, which Raspberry Pi OS Lite doesn't have), you can ask the kernel for the native mode by adding this to the single line in `/boot/firmware/cmdline.txt` and rebooting (⚠ untested):
+
+```
+video=HDMI-A-1:480x320@60
+```
+
+### Touch
+
+The touch panel appears as a normal USB input device. Check it:
+
+```bash
+ls /dev/input/by-id/
+sudo apt install evtest && sudo evtest      # touch the screen: ABS_X / ABS_Y lines scroll by
+```
+
+The JukeBox finds it automatically. If a tap lands in the wrong place (mirrored or swapped), edit `/etc/jukebox/jukebox.json` → `"touch"`: set `flip_x`, `flip_y` or `swap_xy` to `true`, then `sudo systemctl restart jazmin-jukebox`. With several input devices, set `"device": "/dev/input/eventN"` or `"name_hint": "<part of the device name>"`.
+
+## Power: one 19 V supply for everything
+
+```
+ PA-1650-02 (19 V 3.42 A) ──► DigiAMP+ DC input ──► amp ──► speakers
+                                       └─► 5 V via GPIO header ──► Pi Zero 2 W ──► USB ──► screen
+```
+
+- The DigiAMP+ accepts **12–24 V DC**, so 19 V is inside its range, and 65 W is far more than this build needs. The DigiAMP+ powers the Pi; the Pi powers the screen. Never connect a second supply to the Pi's own power input.
+- ⚠ **Check the plug.** The PA-1650-02 has a fixed barrel plug and the DigiAMP+ has its own DC input. Confirm they are the same size and **centre-positive** before connecting (measure the plug, or check the supply's label). Use a matching adapter if not. Wrong polarity can destroy the board.
+- ⚠ **19 V is louder than 12 V.** On the same speakers, 19 V lets the DigiAMP+ deliver considerably more than 15 W per channel into 4 Ω. Your speakers are rated 15 W: keep the volume modest, avoid sustained loud bass, and consider capping the maximum volume. The JukeBox does not enforce a volume cap.
+- The UI's `OK` / `LOW` indicator shows the Pi's undervoltage flag. The Pi's 5 V rail now also feeds the screen, so if `LOW` ever appears, check the DigiAMP+ supply and cables first.
+- Audio output is configured by `install.sh` via `dtoverlay=iqaudio-dacplus,auto_mute_amp` (the amp mutes itself when nothing plays). To keep it always on, change it to `unmute_amp` in `/boot/firmware/config.txt`.
 - Speakers connect to the DigiAMP+ screw terminals — **observe polarity** (+/−) on both channels.
-- The amp handles 4 Ω loads fine; your 15 W speakers are well within its capability. Start with the volume low.
-- A 12 V supply is within the DigiAMP+'s 12–24 V input range. Use a supply rated for the amplifier and the connected hardware; the speaker's 15 W rating is not a limiter, so keep the volume at a level the speakers can safely handle.
-- The UI reads the Raspberry Pi firmware's current undervoltage flag and displays `LOW` if the Pi's 5 V supply is below its safe threshold, or `OK` when no warning is active. Because the DigiAMP+ converts the battery input to power the Pi, a low battery may eventually trigger this warning; it can also be caused by supply, wiring, or load problems. This is not a direct 12 V battery voltage/current reading; use your separate battery volt/amp meter for those measurements.
-- Audio output is configured by `install.sh` via `dtoverlay=iqaudio-dacplus,auto_mute_amp` (the amp mutes itself when nothing plays — good for battery use). If you prefer it always on, change it to `unmute_amp` in `/boot/firmware/config.txt`.
 
 ## Pi Zero 2 W + DigiAMP+ physical note
 
-The DigiAMP+ is a full-size HAT. On a Zero 2 W you need a GPIO adapter cable/header expander to connect both the DigiAMP+ and the display's wires. Any standard "Pi Zero to HAT" adapter cable works; keep the wiring table above for the display side.
+The DigiAMP+ is a full-size HAT. On a Zero 2 W you need a GPIO adapter cable/header expander to connect it. The screen uses no GPIO pins, so the DigiAMP+ now owns the whole header (v0.0.1's display wiring table is gone).
+
+## Music storage
+
+v0.0.1 kept music on the 2" screen's own SD slot. The Osoyoo HDMI screen has no SD slot, and the Pi Zero 2 W's only data USB port is used by the touch cable, so v0.0.2 keeps music on the **Pi's own microSD card** in `/var/lib/mopidy/music`. Fill it from any phone or PC through the `jukebox-music` Samba share (`\\jazmin.local\jukebox-music`), then run `sudo jukebox-scan`. To also use a USB stick, put a powered USB hub on the Pi's data port, plug both the touch cable and the stick into it, and add the stick to `media_dirs` in `/etc/mopidy/mopidy.conf`.
 
 ## First-boot checklist
 
-1. DigiAMP+ has 12 V; Pi LED lights up.
-2. Boot; wait ~1 minute. The screen shows the Jazmin's JukeBox header and "Starting up…".
-3. `ssh pi@jazmin.local` works, Iris loads on your phone.
-4. `sudo i2cdetect -y 1` shows `15` (touch controller present).
+1. The 19 V supply is on; the Pi's LED lights up and the screen shows boot text, then the JukeBox splash.
+2. `cat /sys/class/graphics/fb0/virtual_size` prints `480,320`.
+3. `ssh pi@jazmin.local` works and Iris loads on your phone.
+4. Tapping the screen works (`sudo evtest` shows touch events).
 5. Play a preset; music comes out of both speakers.
 
-If the screen is blank but everything else works, re-check pins 8/9/10 of the module cable (CS/DC/RST) — they are the usual suspects.
+If the screen stays dark but everything else works: re-seat the HDMI cable, check `journalctl -u jazmin-jukebox -f` for a framebuffer error, and make sure the screen's power switch is on.

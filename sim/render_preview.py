@@ -117,7 +117,7 @@ RADIO_STATE = {
 LIB_STATE = {
     "connected": True, "playback": "playing", "volume": 45, "muted": False,
     "random": True, "title": "Addicted to Music Rock", "subtitle": "Jan Satorras",
-    "uri": "file:///mnt/screen-sd/Jazz.mp3",
+    "uri": "file:///var/lib/mopidy/music/Jazz.mp3",
     "source": "library", "position_ms": 88000, "length_ms": 195000,
 }
 PAUSED_STATE = dict(LIB_STATE, playback="paused")
@@ -157,8 +157,8 @@ if __name__ == "__main__":
 
     frames = build_frames()
 
-    # sim/out/*.png      -> true 320x240 output (exactly what the panel shows)
-    # sim/out/2x/*.png  -> 640x480 zoom previews (the same design zoomed 2x,
+    # sim/out/*.png      -> true 480x320 output (exactly what the panel shows)
+    # sim/out/2x/*.png  -> 960x640 zoom previews (the same design zoomed 2x,
     #                      so it can be judged comfortably on a large monitor)
     OUT2X = os.path.join(OUT, "2x")
     os.makedirs(OUT2X, exist_ok=True)
@@ -168,10 +168,10 @@ if __name__ == "__main__":
             app.image.save(os.path.join(OUT2X, f"{name}.png"))
         print("rendered", name)
 
-    sheet = Image.new("RGB", (320 * 4 + 40, 240 * 2 + 30), (40, 40, 40))
+    sheet = Image.new("RGB", (480 * 4 + 50, 320 * 2 + 30), (40, 40, 40))
     for i, (name, app) in enumerate(frames):
-        x = 10 + (i % 4) * 330
-        y = 10 + (i // 4) * 250
+        x = 10 + (i % 4) * 490
+        y = 10 + (i // 4) * 330
         sheet.paste(app.display.frame, (x, y))
     sheet.save(os.path.join(OUT, "contact_sheet.png"))
     print("contact sheet written")

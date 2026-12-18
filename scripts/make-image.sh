@@ -79,10 +79,10 @@ on_chroot <<'CHROOT'
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   mopidy gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-  gstreamer1.0-alsa python3-pil python3-numpy python3-requests python3-spidev \
-  python3-rpi.gpio samba ffmpeg fonts-dejavu-core jq device-tree-compiler raspi-utils
+  gstreamer1.0-alsa python3-pil python3-numpy python3-requests python3-evdev \
+  samba ffmpeg fonts-dejavu-core jq raspi-utils
 pip3 install --break-system-packages --no-deps Mopidy-Iris==3.70.0 Mopidy-Local==3.3.0 Mopidy-TuneIn==1.1.0
-pip3 install --break-system-packages smbus2 uritools
+pip3 install --break-system-packages uritools mutagen
 CHROOT
 
 mkdir -p "${ROOTFS_DIR}/opt/jukebox" "${ROOTFS_DIR}/etc/jukebox" \
@@ -97,7 +97,6 @@ install -m 0644 files/etc/systemd/system/jukebox-ui.service \
 install -m 0755 files/usr/local/bin/* "${ROOTFS_DIR}/usr/local/bin/"
 install -m 0644 files/etc/samba/conf.d/jukebox-smb.conf \
   "${ROOTFS_DIR}/etc/samba/conf.d/"
-install -m 0644 files/root/jazmin-sd.dts "${ROOTFS_DIR}/root/"
 
 on_chroot <<'CHROOT'
 grep -q "conf.d" /etc/samba/smb.conf || echo "include = /etc/samba/conf.d" >> /etc/samba/smb.conf
@@ -116,7 +115,6 @@ cp "$PROJECT_DIR/etc/samba/jukebox-smb.conf" "$STAGE/01-install/files/etc/samba/
 cp "$PROJECT_DIR/etc/systemd/jazmin-jukebox.service" "$STAGE/01-install/files/etc/systemd/system/jukebox-ui.service"
 cp "$PROJECT_DIR/scripts/jukebox-scan.sh" "$STAGE/01-install/files/usr/local/bin/jukebox-scan"
 cp "$PROJECT_DIR/scripts/jukebox-station.sh" "$STAGE/01-install/files/usr/local/bin/jukebox-station"
-cp "$PROJECT_DIR/overlays/jazmin-sd.dts" "$STAGE/01-install/files/root/jazmin-sd.dts"
 
 # config.txt additions are applied on first boot instead (see firstrun below)
 cat > "$STAGE/01-install/files/root/firstrun.sh" <<'EOF'
@@ -126,21 +124,13 @@ CONFIG=/boot/firmware/config.txt
 [[ -f $CONFIG ]] || CONFIG=/boot/config.txt
 grep -q "jazmin jukebox" "$CONFIG" || cat >> "$CONFIG" <<'CFG'
 # >>> jazmin jukebox >>>
-dtparam=spi=on
-dtparam=i2c_arm=on
 dtparam=audio=off
 dtoverlay=iqaudio-dacplus,auto_mute_amp
-dtoverlay=jazmin-sd
 # <<< jazmin jukebox <<<
 CFG
-dtc -@ -I dts -O dtb -o /boot/firmware/overlays/jazmin-sd.dtbo /root/jazmin-sd.dts \
-  || dtc -I dts -O dtb -o /boot/firmware/overlays/jazmin-sd.dtbo /root/jazmin-sd.dts
-mkdir -p /mnt/screen-sd
-grep -q "screen-sd" /etc/fstab \
-  || echo "/dev/mmcblk1p1 /mnt/screen-sd vfat nofail,x-systemd.device-timeout=5s,uid=mopidy,gid=mopidy,umask=0000 0 0" >> /etc/fstab
 mkdir -p /var/lib/mopidy/music /var/lib/mopidy/playlists
 chown -R mopidy:mopidy /var/lib/mopidy
-usermod -aG spi,i2c,gpio pi 2>/dev/null || true
+usermod -aG video,input pi 2>/dev/null || true
 systemctl enable --now jukebox-ui 2>/dev/null || true
 systemctl disable jazmin-firstboot 2>/dev/null || true
 rm -f /etc/systemd/system/jazmin-firstboot.service

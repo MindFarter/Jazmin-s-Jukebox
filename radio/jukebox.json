@@ -4,23 +4,15 @@
   "mopidy_url": "http://127.0.0.1:6680/mopidy/rpc",
   "splash_seconds": 3.0,
   "gif_path": "/opt/jukebox/assets/JJukebox.gif",
-  "music_dir": "/mnt/screen-sd",
+  "music_dir": "/var/lib/mopidy/music",
   "dim_after_seconds": 60,
   "display": {
-    "rotation": 90,
-    "pins": {
-      "dc": 17,
-      "rst": 4,
-      "bl": 12
-    },
-    "spi": {
-      "bus": 0,
-      "device": 0,
-      "speed_hz": 40000000
-    }
+    "device": "/dev/fb0"
   },
   "touch": {
-    "swap_xy": true,
+    "device": null,
+    "name_hint": null,
+    "swap_xy": false,
     "flip_x": false,
     "flip_y": false
   },

@@ -35,7 +35,8 @@ Each station has a `name`, a `genre` (shown under the name on the settings scree
 
 All drawing happens in `/opt/jukebox/jukebox.py` with Pillow — no framework, no skin PNGs, everything coded in. Useful anchors:
 
-- `SCREEN_W, SCREEN_H` — 320x240 landscape.
+- `SCREEN_W, SCREEN_H` — 480x320 landscape (the Osoyoo 3.5" screen).
+- The layout constants (`CARD`, `ART_BOX`, `PROG`, `STATION_PANEL`, `ROW_H` …) sit next to `BTN_XS`; icons are drawn 20 px big and zoomed with `_icon(fn, x, y, colour, zoom)`.
 - `BTN_XS / BTN_Y` — the six round transport buttons on the player screen.
 - `GRID_X / GRID_Y` and `GRID_ITEMS` — the settings icon grid.
 - `draw_splash()` / `draw_player()` / `draw_settings()` — one method per screen.
@@ -47,18 +48,17 @@ The splash GIF lives at `/opt/jukebox/assets/JJukebox.gif` and its boot duration
 
 Fonts live in `/opt/jukebox/fonts/`. Drop any TTF in there and reference it in the `Fonts` class. Righteous (retro) and Press Start 2P are included under the SIL OFL license.
 
-## Display orientation
+## Display and touch
 
-The UI is landscape by default (`rotation: 90` + touch `swap_xy`). If the image or touch appears mirrored/upside-down on your panel, tweak `flip_x` / `flip_y` in `/etc/jukebox/jukebox.json`, or use `rotation: 270` instead of 90.
+The picture goes out over HDMI and is written to `/dev/fb0`; touch is a USB device. If taps land mirrored or swapped, set `flip_x`, `flip_y` or `swap_xy` under `"touch"` in `/etc/jukebox/jukebox.json`. To rotate the screen 180°, use the screen's own button combination (see the Osoyoo page) and flip both touch axes. If the interface feels slow on the Pi Zero 2 W, set `"render_scale": 1` (less smoothing, much less CPU). See [HARDWARE.md](HARDWARE.md) for resolution and touch troubleshooting.
 
 ## Extra music storage
 
-The screen's own SD card (mounted at /mnt/screen-sd via the jazmin-sd overlay) is the default library. To also allow a USB stick, list it in `/etc/mopidy/mopidy.conf`:
+Music lives on the Pi's SD card in `/var/lib/mopidy/music` (the `jukebox-music` Samba share). To also allow a USB stick (needs a powered hub, because the touch cable uses the Pi's only data port), list it in `/etc/mopidy/mopidy.conf`:
 
 ```ini
 [file]
 media_dirs =
-    /mnt/screen-sd|Screen SD
     /var/lib/mopidy/music|Music
     /mnt/usb|USB
 ```
@@ -85,7 +85,7 @@ Remember to strip your Wi-Fi credentials from a distributed image (`sudo nmcli c
 
 ## Project ideas
 
-- OLED VU meter on a second SPI device
-- Rotary encoder as volume knob (spare GPIOs: 5, 6, 13, 16, 19, 20, 21)
+- Rotary encoder as volume knob (the screen uses no GPIO now; the DigiAMP+ uses GPIO 18–27, so 4–17 are free except I2C on 2/3)
+- A hardware volume cap to protect the 15 W speakers on the 19 V supply
 - A "credits" animation when a preset is chosen
 - Spotify/YouTube Music via extra Mopidy extensions (they need accounts — deliberately not included)
